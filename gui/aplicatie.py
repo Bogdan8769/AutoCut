@@ -1,391 +1,279 @@
+import csv
+import json
 import tkinter as tk
-from tkinter import ttk, messagebox, filedialog
-import customtkinter as ctk
-from PIL import Image, ImageDraw
+from collections import Counter
+from pathlib import Path
+from tempfile import NamedTemporaryFile
+from tkinter import filedialog, messagebox, ttk
+
+from PIL import Image, ImageDraw, ImageFont, ImageTk
 from core.modele import Coala, Piesa
 from core.optimizator import OptimizatorDebitare
 
-ctk.set_appearance_mode("Dark")
-ctk.set_default_color_theme("blue")
+
+PROFILURI = {"Fără": (0, 0), "│": (1, 0), "║": (2, 0), "─": (0, 1),
+             "═": (0, 2), "└": (1, 1), "⊐": (1, 2), "⊔": (2, 1), "□": (2, 2)}
+CAMPURI_COALA = ("lungime", "latime", "grosime_panza", "margine_tivire")
+CAMPURI_PIESA = ("nume", "lungime", "latime", "cantitate", "permite_rotatie",
+                 "cant_lungime", "cant_latime", "laturi_cant_l", "laturi_cant_w")
 
 
-class AplicatieAutoCut(ctk.CTk):
+def date_obiect(obiect, campuri):
+    return {camp: getattr(obiect, camp) for camp in campuri}
+
+
+def schita(coala, pagina, dimensiuni):
+    w, h = dimensiuni
+    imagine = Image.new("RGB", (w, h), "#f4f6f5")
+    draw = ImageDraw.Draw(imagine)
+    font = ImageFont.load_default(size=max(12, min(w // 65, 26)))
+    scara = min((w - 32) / coala.lungime, (h - 68) / coala.latime)
+    ox, oy = (w - coala.lungime * scara) / 2, 44 + (h - 60 - coala.latime * scara) / 2
+    draw.text((12, 8), f"Coala {pagina.index}   {coala.lungime:g} × {coala.latime:g} mm"
+              f"    |    Utilizare {100 - pagina.procent_deseu:.1f}%", font=font, fill="#192d34")
+    dreapta, jos = ox + coala.lungime * scara, oy + coala.latime * scara
+    draw.rectangle((ox, oy, dreapta, jos), fill="#e1ceb0", outline="#857257")
+    t = coala.margine_tivire * scara
+    draw.rectangle((ox+t, oy+t, dreapta-t, jos-t), outline="#ab997d")
+    culori = ("#276a76", "#40705b", "#4a6890", "#755874", "#88603e")
+    for p in pagina.piese_amplasate:
+        x, y = ox + p.x * scara, oy + p.y * scara
+        x2, y2 = x + p.lungime * scara, y + p.latime * scara
+        culoare = culori[sum(map(ord, p.nume)) % len(culori)]
+        draw.rectangle((x, y, x2, y2), fill=culoare, outline="white")
+        sursa = p.piesa_originala
+        nl, nw = sursa.laturi_cant_l, sursa.laturi_cant_w
+        # Ordine circulară: sus, dreapta, jos, stânga. O rotație este orară.
+        laturi = [nw == 2, nl == 2 or (nl, nw) == (1, 2), nw >= 1,
+                  nl >= 1 and (nl, nw) != (1, 2)]
+        if p.rotita:
+            laturi = laturi[-1:] + laturi[:-1]
+        colturi = [(x,y), (x2,y), (x2,y2), (x,y2)]
+        for i, cant in enumerate(laturi):
+            if cant:
+                draw.line([colturi[i], colturi[(i+1) % 4]], fill="#ffcc47", width=3)
+        eticheta = f"{p.nume}\n{p.lungime:g} × {p.latime:g}"
+        bbox = draw.multiline_textbbox((0, 0), eticheta, font=font)
+        if bbox[2] + 8 < x2-x and bbox[3] + 8 < y2-y:
+            draw.multiline_text((x+4, y+3), eticheta, font=font, fill="white")
+    return imagine
+
+
+class AplicatieAutoCut(tk.Tk):
     def __init__(self):
         super().__init__()
-        self.title("AutoCut - Debitare PAL & Cantuire")
-        self.geometry("1340x800")
-
+        self.title("AutoCut · Debitare PAL")
+        self.geometry("1140x720")
         self.lista_piese = []
         self.rezultat = None
         self.pagina_curenta = 0
-        self.coala_setari = None
+        self._redesenare = None
+        self.coala = [tk.StringVar(value=v) for v in ("2800", "2070", "4", "10")]
+        self.piesa = [tk.StringVar(value=v) for v in ("", "", "", "1")]
+        self.rotire = tk.BooleanVar(value=True)
+        self.profil = tk.StringVar(value="Fără")
+        self.grosime = tk.StringVar(value="2")
+        self.mesaj = tk.StringVar(value="Adaugă piesele de debitat.")
+        self._interfata()
+        for v in self.coala:
+            v.trace_add("write", lambda *_: self._invalideaza())
 
-        self.tipare_cant = {
-            "Fără": (0, 0),
-            "│": (1, 0),
-            "║": (2, 0),
-            "─": (0, 1),
-            "═": (0, 2),
-            "└": (1, 1),
-            "⊐": (1, 2),
-            "⊔": (2, 1), 
-            "□": (2, 2)  
-        }
-        self.profil_selectat = "Fără"
+    def _interfata(self):
+        meniu = tk.Menu(self)
+        fisier = tk.Menu(meniu, tearoff=False)
+        fisier.add_command(label="Deschide proiect…", command=self.deschide)
+        fisier.add_command(label="Salvează proiect…", command=self.salveaza)
+        meniu.add_cascade(label="Proiect", menu=fisier)
+        self.configure(menu=meniu)
+        stanga = ttk.Frame(self, padding=10)
+        stanga.pack(side="left", fill="y")
+        def campuri(titlu, nume, valori):
+            cadru = ttk.LabelFrame(stanga, text=titlu, padding=8)
+            cadru.pack(fill="x", pady=4)
+            for i, (n, v) in enumerate(zip(nume, valori)):
+                r, c = divmod(i, 2)
+                ttk.Label(cadru, text=n).grid(row=r, column=2*c, sticky="w")
+                ttk.Entry(cadru, textvariable=v, width=11).grid(row=r, column=2*c+1, padx=4, pady=3)
+            return cadru
+        campuri("Coala de PAL · mm", ("Lungime", "Lățime", "Pânză", "Tivire/latură"), self.coala)
+        form = campuri("Piesă · cote de debitare în mm", ("Denumire", "Lungime", "Lățime", "Bucăți"), self.piesa)
+        ttk.Label(form, text="Profil cant").grid(row=2, column=0)
+        ttk.Combobox(form, values=list(PROFILURI), textvariable=self.profil, width=8,
+                     state="readonly").grid(row=2, column=1)
+        ttk.Label(form, text="Cant (mm)").grid(row=2, column=2)
+        ttk.Combobox(form, values=("0.4", "0.8", "1", "2"), textvariable=self.grosime, width=8).grid(row=2,column=3)
+        ttk.Checkbutton(form, text="Permite rotirea piesei cu 90°", variable=self.rotire).grid(row=3,columnspan=4,sticky="w")
+        ttk.Button(form, text="Adaugă piesa", command=self.adauga_piesa).grid(row=4,columnspan=4,sticky="ew")
+        ttk.Label(stanga, text="Lista pieselor · dimensiuni în mm").pack(anchor="w", pady=(8,2))
+        cadru = ttk.Frame(stanga)
+        cadru.pack(fill="both", expand=True)
+        cols = ("Piesă", "Debitare", "Buc.", "Cant", "Finisată")
+        self.tabel = ttk.Treeview(cadru, columns=cols, show="headings", selectmode="extended", height=7)
+        for n, marime in zip(cols, (90,90,35,62,92)):
+            self.tabel.heading(n, text=n)
+            self.tabel.column(n, width=marime)
+        scroll = ttk.Scrollbar(cadru, command=self.tabel.yview)
+        scroll.pack(side="right", fill="y")
+        self.tabel.configure(yscrollcommand=scroll.set)
+        self.tabel.pack(side="left", fill="both", expand=True)
+        ttk.Button(stanga,text="Șterge selecția",command=self.sterge_piesa).pack(fill="x", pady=4)
+        ttk.Button(stanga,text="Calculează planul",command=self.calculeaza).pack(fill="x")
+        dreapta = ttk.Frame(self,padding=10)
+        dreapta.pack(fill="both",expand=True)
+        nav = ttk.Frame(dreapta)
+        nav.pack(fill="x")
+        self.inapoi = ttk.Button(nav,text="◀",width=4,command=lambda:self.pagina(-1))
+        self.inainte = ttk.Button(nav,text="▶",width=4,command=lambda:self.pagina(1))
+        self.export = ttk.Button(nav,text="Schiță PNG…",command=self.exporta_schita)
+        self.csv = ttk.Button(nav,text="Lista CSV…",command=self.exporta_csv)
+        for b in (self.inapoi,self.inainte,self.export,self.csv):
+            b.pack(side="left",padx=2)
+            b.configure(state="disabled")
+        ttk.Label(dreapta,textvariable=self.mesaj,wraplength=550).pack(anchor="w",pady=8)
+        self.canvas = tk.Canvas(dreapta,bg="#f4f6f5",highlightthickness=0)
+        self.canvas.pack(fill="both",expand=True)
+        self.canvas.bind("<Configure>",self._redimensionare)
 
-        self.creeaza_gui()
+    def _redimensionare(self, event):
+        if self._redesenare:
+            self.after_cancel(self._redesenare)
+        self._redesenare = self.after(80,self.deseneaza)
 
-    def creeaza_gui(self):
-        # --- Panou Stanga ---
-        panou_stanga = ctk.CTkFrame(self, width=420, corner_radius=10)
-        panou_stanga.pack(side="left", fill="y", padx=10, pady=10)
+    def _invalideaza(self):
+        self.rezultat = None
+        self.pagina_curenta = 0
+        self.canvas.delete("all")
+        self.mesaj.set("Calculează planul pentru lista curentă.")
+        for b in (self.inapoi,self.inainte,self.export,self.csv):
+            b.configure(state="disabled")
 
-        ctk.CTkLabel(panou_stanga, text="1. Parametri Coală (mm)", font=("Segoe UI", 13, "bold")).pack(anchor="w", padx=10, pady=(8, 2))
-
-        f_coala = ctk.CTkFrame(panou_stanga, fg_color="transparent")
-        f_coala.pack(fill="x", padx=10, pady=2)
-
-        ctk.CTkLabel(f_coala, text="Lungime:").grid(row=0, column=0, sticky="w", pady=2)
-        self.txt_L_coala = ctk.CTkEntry(f_coala, width=75)
-        self.txt_L_coala.insert(0, "2800")
-        self.txt_L_coala.grid(row=0, column=1, padx=5, pady=2)
-
-        ctk.CTkLabel(f_coala, text="Lățime:").grid(row=0, column=2, sticky="w", pady=2, padx=(10, 0))
-        self.txt_l_coala = ctk.CTkEntry(f_coala, width=75)
-        self.txt_l_coala.insert(0, "2070")
-        self.txt_l_coala.grid(row=0, column=3, padx=5, pady=2)
-
-        ctk.CTkLabel(f_coala, text="Pânză:").grid(row=1, column=0, sticky="w", pady=2)
-        self.txt_panza = ctk.CTkEntry(f_coala, width=75)
-        self.txt_panza.insert(0, "4")
-        self.txt_panza.grid(row=1, column=1, padx=5, pady=2)
-
-        ctk.CTkLabel(f_coala, text="Tivire:").grid(row=1, column=2, sticky="w", pady=2, padx=(10, 0))
-        self.txt_tivire = ctk.CTkEntry(f_coala, width=75)
-        self.txt_tivire.insert(0, "10")
-        self.txt_tivire.grid(row=1, column=3, padx=5, pady=2)
-
-        # 2. Adaugare Piesa
-        ctk.CTkLabel(panou_stanga, text="2. Adăugare Piesă", font=("Segoe UI", 13, "bold")).pack(anchor="w", padx=10, pady=(10, 2))
-
-        f_piesa = ctk.CTkFrame(panou_stanga, fg_color="transparent")
-        f_piesa.pack(fill="x", padx=10, pady=2)
-
-        ctk.CTkLabel(f_piesa, text="Nume:").grid(row=0, column=0, sticky="w", pady=2)
-        self.txt_nume = ctk.CTkEntry(f_piesa, width=120)
-        self.txt_nume.insert(0, "Ușă")
-        self.txt_nume.grid(row=0, column=1, padx=5, pady=2)
-
-        ctk.CTkLabel(f_piesa, text="Cantitate:").grid(row=0, column=2, sticky="w", pady=2, padx=(5, 0))
-        self.txt_cantitate = ctk.CTkEntry(f_piesa, width=65)
-        self.txt_cantitate.insert(0, "1")
-        self.txt_cantitate.grid(row=0, column=3, padx=5, pady=2)
-
-        ctk.CTkLabel(f_piesa, text="Lungime:").grid(row=1, column=0, sticky="w", pady=2)
-        self.txt_L_piesa = ctk.CTkEntry(f_piesa, width=120)
-        self.txt_L_piesa.grid(row=1, column=1, padx=5, pady=2)
-
-        ctk.CTkLabel(f_piesa, text="Lățime:").grid(row=1, column=2, sticky="w", pady=2, padx=(5, 0))
-        self.txt_l_piesa = ctk.CTkEntry(f_piesa, width=65)
-        self.txt_l_piesa.grid(row=1, column=3, padx=5, pady=2)
-
-        # Zona Simboluri Cant
-        f_cant = ctk.CTkFrame(panou_stanga, corner_radius=6)
-        f_cant.pack(fill="x", padx=10, pady=6)
-
-        f_grosime = ctk.CTkFrame(f_cant, fg_color="transparent")
-        f_grosime.pack(fill="x", padx=8, pady=(4, 2))
-
-        ctk.CTkLabel(f_grosime, text="Grosime cant (mm):", font=("Segoe UI", 11, "bold")).pack(side="left")
-        self.combo_grosime_cant = ctk.CTkComboBox(f_grosime, values=["0.4", "0.8", "1", "2"], width=75)
-        self.combo_grosime_cant.set("2")
-        self.combo_grosime_cant.pack(side="left", padx=10)
-
-        ctk.CTkLabel(f_cant, text="Selectează laturile cantuite:", font=("Segoe UI", 10)).pack(anchor="w", padx=8, pady=(4, 2))
-
-        f_butoane_cant = ctk.CTkFrame(f_cant, fg_color="transparent")
-        f_butoane_cant.pack(fill="x", padx=6, pady=(0, 6))
-
-        self.butoane_profil = {}
-        profiluri = ["Fără", "│", "║", "─", "═", "└", "⊐", "⊔", "□"]
-
-        for idx, p in enumerate(profiluri):
-            r = idx // 5  # asezam cate 5 pe rand ca sa incapa frumos
-            c = idx % 5
-            culoare_bg = "#1f538d" if p == "Fără" else "#333333"
-            marime_font = 10 if p == "Fără" else 14
-
-            btn = ctk.CTkButton(
-                f_butoane_cant,
-                text=p,
-                width=38,
-                height=28,
-                font=("Segoe UI", marime_font, "bold"),
-                fg_color=culoare_bg,
-                command=lambda val=p: self._selecteaza_profil_cant(val)
-            )
-            btn.grid(row=r, column=c, padx=2, pady=2)
-            self.butoane_profil[p] = btn
-
-        self.bifa_rotatie = ctk.BooleanVar(value=True)
-        ctk.CTkCheckBox(panou_stanga, text="Permite rotire", variable=self.bifa_rotatie).pack(anchor="w", padx=15, pady=4)
-
-        ctk.CTkButton(panou_stanga, text="Adaugă Piesă", fg_color="#27ae60", hover_color="#219150", command=self.adauga_piesa).pack(fill="x", padx=10, pady=5)
-
-        # Stil Dark Mode pentru Tabel
-        stil = ttk.Style()
-        stil.theme_use("clam")
-        stil.configure("Treeview", background="#252525", foreground="#ffffff", fieldbackground="#252525", rowheight=24, borderwidth=0, font=("Segoe UI", 9))
-        stil.configure("Treeview.Heading", background="#333333", foreground="#38b6ff", relief="flat", font=("Segoe UI", 9, "bold"))
-        stil.map("Treeview", background=[("selected", "#1f538d")])
-
-        self.tabel = ttk.Treeview(panou_stanga, columns=("nume", "L", "l", "cant", "profil", "L_fin", "l_fin"), show="headings", height=6)
-        self.tabel.heading("nume", text="Piesă")
-        self.tabel.heading("L", text="Lungime")
-        self.tabel.heading("l", text="Lățime")
-        self.tabel.heading("cant", text="Buc")
-        self.tabel.heading("profil", text="Cant")
-        self.tabel.heading("L_fin", text="L Fin")
-        self.tabel.heading("l_fin", text="l Fin")
-
-        self.tabel.column("nume", width=75)
-        self.tabel.column("L", width=55, anchor="center")
-        self.tabel.column("l", width=50, anchor="center")
-        self.tabel.column("cant", width=35, anchor="center")
-        self.tabel.column("profil", width=65, anchor="center")
-        self.tabel.column("L_fin", width=45, anchor="center")
-        self.tabel.column("l_fin", width=45, anchor="center")
-        self.tabel.pack(fill="x", padx=10, pady=5)
-
-        ctk.CTkButton(panou_stanga, text="Șterge Piesă", fg_color="#c0392b", hover_color="#962d22", height=28, command=self.sterge_piesa).pack(fill="x", padx=10, pady=3)
-        ctk.CTkButton(panou_stanga, text="CALCULEAZĂ", height=38, font=("Segoe UI", 12, "bold"), command=self.calculeaza).pack(fill="x", padx=10, pady=(10, 8))
-
-        # --- Panou Dreapta ---
-        panou_dreapta = ctk.CTkFrame(self, corner_radius=10)
-        panou_dreapta.pack(side="right", fill="both", expand=True, padx=10, pady=10)
-
-        nav = ctk.CTkFrame(panou_dreapta, fg_color="transparent")
-        nav.pack(fill="x", padx=10, pady=5)
-
-        self.btn_inapoi = ctk.CTkButton(nav, text="◀ Înapoi", width=80, state="disabled", command=self.pagina_inapoi)
-        self.btn_inapoi.pack(side="left")
-
-        self.lbl_pag = ctk.CTkLabel(nav, text="Coala 0/0", font=("Segoe UI", 12, "bold"))
-        self.lbl_pag.pack(side="left", padx=12)
-
-        self.btn_inainte = ctk.CTkButton(nav, text="Înainte ▶", width=80, state="disabled", command=self.pagina_inainte)
-        self.btn_inainte.pack(side="left")
-
-        self.btn_export = ctk.CTkButton(nav, text="📷 Export Schiță", width=110, fg_color="#d35400", hover_color="#b94600", command=self.exporta_schita)
-        self.btn_export.pack(side="left", padx=12)
-
-        self.lbl_stat = ctk.CTkLabel(nav, text="", font=("Segoe UI", 11))
-        self.lbl_stat.pack(side="right")
-
-        self.canvas = tk.Canvas(panou_dreapta, bg="#181818", highlightthickness=0)
-        self.canvas.pack(fill="both", expand=True, padx=10, pady=10)
-
-    def _selecteaza_profil_cant(self, profil):
-        self.profil_selectat = profil
-        for nume_b, btn in self.butoane_profil.items():
-            if nume_b == profil:
-                btn.configure(fg_color="#1f538d")
-            else:
-                btn.configure(fg_color="#333333")
+    def _insereaza(self,p):
+        profil = next(k for k,v in PROFILURI.items() if v == (p.laturi_cant_l,p.laturi_cant_w))
+        self.lista_piese.append(p)
+        self.tabel.insert("","end",values=(p.nume,f"{p.lungime:g} × {p.latime:g}",p.cantitate,
+                              profil,f"{p.lungime_finita:g} × {p.latime_finita:g}"))
 
     def adauga_piesa(self):
+        nl,nw = PROFILURI[self.profil.get()]
         try:
-            nume = self.txt_nume.get() or "Piesă"
-            L = float(self.txt_L_piesa.get())
-            l = float(self.txt_l_piesa.get())
-            cant = int(self.txt_cantitate.get())
-
-            if L <= 0 or l <= 0 or cant <= 0:
-                return
-
-            grosime_cant = float(self.combo_grosime_cant.get())
-            lat_L, lat_l = self.tipare_cant[self.profil_selectat]
-
-            piesa = Piesa(
-                nume, L, l, cant, self.bifa_rotatie.get(),
-                cant_lungime=grosime_cant,
-                cant_latime=grosime_cant,
-                laturi_cant_l=lat_L,
-                laturi_cant_w=lat_l
-            )
-            self.lista_piese.append(piesa)
-
-            text_cant_tabel = f"{self.profil_selectat} ({grosime_cant})" if self.profil_selectat != "Fără" else "-"
-
-            self.tabel.insert("", "end", values=(
-                nume,
-                int(piesa.lungime),
-                int(piesa.latime),
-                cant,
-                text_cant_tabel,
-                f"{piesa.lungime_finita:.1f}".rstrip('0').rstrip('.'),
-                f"{piesa.latime_finita:.1f}".rstrip('0').rstrip('.')
-            ))
-            self.txt_L_piesa.delete(0, "end")
-            self.txt_l_piesa.delete(0, "end")
-        except ValueError:
-            messagebox.showerror("Eroare", "Date invalide!")
+            p = Piesa(*(v.get() for v in self.piesa),self.rotire.get(),self.grosime.get(),self.grosime.get(),nl,nw)
+        except ValueError as e:
+            messagebox.showerror("Piesă invalidă",str(e))
+            return
+        self._insereaza(p)
+        self._invalideaza()
 
     def sterge_piesa(self):
-        sel = self.tabel.selection()
-        for item in sel:
-            idx = self.tabel.index(item)
-            del self.lista_piese[idx]
+        for item in self.tabel.selection():
+            del self.lista_piese[self.tabel.index(item)]
             self.tabel.delete(item)
+        self._invalideaza()
+
+    def _coala(self):
+        return Coala(*(v.get() for v in self.coala))
 
     def calculeaza(self):
         if not self.lista_piese:
+            messagebox.showinfo("Lista este goală","Adaugă cel puțin o piesă.")
             return
-
         try:
-            self.coala_setari = Coala(self.txt_L_coala.get(), self.txt_l_coala.get(), self.txt_panza.get(), self.txt_tivire.get())
-        except ValueError:
+            self.coala_setari = self._coala()
+        except ValueError as e:
+            messagebox.showerror("Coală invalidă",str(e))
             return
+        self._invalideaza()
+        self.rezultat = OptimizatorDebitare(self.coala_setari).optimizeaza(self.lista_piese)
+        self.pagina(0)
+        if self.rezultat.piese_neincapute:
+            lipsa = Counter((p.nume,p.lungime,p.latime) for p in self.rezultat.piese_neincapute)
+            detalii = "\n".join(f"{n} ({l:g} × {a:g} mm) — {nr} buc." for (n,l,a),nr in lipsa.items())
+            messagebox.showwarning("Piese care nu încap",detalii)
 
-        opt = OptimizatorDebitare(self.coala_setari)
-        self.rezultat = opt.optimizeaza(self.lista_piese)
-        self.pagina_curenta = 0
-        self.afiseaza_coala()
-
-    def pagina_inapoi(self):
-        if self.rezultat and self.pagina_curenta > 0:
-            self.pagina_curenta -= 1
-            self.afiseaza_coala()
-
-    def pagina_inainte(self):
-        if self.rezultat and self.pagina_curenta < len(self.rezultat.coli) - 1:
-            self.pagina_curenta += 1
-            self.afiseaza_coala()
-
-    def afiseaza_coala(self):
-        if not self.rezultat or not self.rezultat.coli:
+    def pagina(self,delta):
+        r = self.rezultat
+        if not r or not r.coli:
+            self.mesaj.set("Nicio piesă nu încape în suprafața utilă a colii.")
             return
+        self.pagina_curenta = max(0,min(self.pagina_curenta+delta,len(r.coli)-1))
+        self.inapoi.configure(state="normal" if self.pagina_curenta else "disabled")
+        self.inainte.configure(state="normal" if self.pagina_curenta+1<len(r.coli) else "disabled")
+        self.csv.configure(state="normal")
+        self.export.configure(state="normal")
+        self.mesaj.set(f"Coala {self.pagina_curenta+1}/{len(r.coli)}   ·   Material neutilizat: "
+                       f"{r.procent_mediu_deseu:.1f}%   ·   Piese neîncăpute: {len(r.piese_neincapute)}")
+        self.deseneaza()
 
-        total = len(self.rezultat.coli)
-        c = self.rezultat.coli[self.pagina_curenta]
-
-        self.lbl_pag.configure(text=f"Coala {self.pagina_curenta + 1}/{total}")
-        self.btn_inapoi.configure(state="normal" if self.pagina_curenta > 0 else "disabled")
-        self.btn_inainte.configure(state="normal" if self.pagina_curenta < total - 1 else "disabled")
-        self.lbl_stat.configure(text=f"Deșeu: {c.procent_deseu:.1f}% | Deșeu mediu: {self.rezultat.procent_mediu_deseu:.1f}%")
-
-        self.deseneaza(c.piese_amplasate)
-
-    def deseneaza(self, piese):
+    def deseneaza(self):
+        self._redesenare = None
+        w,h = self.canvas.winfo_width(),self.canvas.winfo_height()
+        if not self.rezultat or not self.rezultat.coli or w<60 or h<90:
+            return
+        pagina = self.rezultat.coli[self.pagina_curenta]
+        self.imagine = ImageTk.PhotoImage(schita(self.coala_setari,pagina,(w,h)))
         self.canvas.delete("all")
-        cw = self.canvas.winfo_width()
-        ch = self.canvas.winfo_height()
-
-        coala = self.coala_setari
-        scara = min((cw - 40) / coala.lungime, (ch - 40) / coala.latime)
-        ox = (cw - coala.lungime * scara) / 2
-        oy = (ch - coala.latime * scara) / 2
-
-        self.canvas.create_rectangle(ox, oy, ox + coala.lungime * scara, oy + coala.latime * scara, fill="#d9c3a3", outline="white", width=2)
-
-        if coala.margine_tivire > 0:
-            t = coala.margine_tivire * scara
-            self.canvas.create_rectangle(ox + t, oy + t, ox + coala.lungime * scara - t, oy + coala.latime * scara - t, outline="#8c7b66", dash=(4, 4))
-
-        culori = ["#2980b9", "#27ae60", "#8e44ad", "#d35400", "#16a085"]
-
-        for p in piese:
-            x1 = ox + p.x * scara
-            y1 = oy + p.y * scara
-            x2 = x1 + p.lungime * scara
-            y2 = y1 + p.latime * scara
-
-            col = culori[hash(p.nume) % len(culori)]
-            self.canvas.create_rectangle(x1, y1, x2, y2, fill=col, outline="#ffffff")
-
-            # Linii de cant (galbene)
-            orig = p.piesa_originala
-            if orig:
-                lat_L = orig.laturi_cant_l
-                lat_l = orig.laturi_cant_w
-
-                lat_oriz = lat_l if p.rotita else lat_L
-                lat_vert = lat_L if p.rotita else lat_l
-
-                if lat_oriz >= 1:
-                    self.canvas.create_line(x1, y1, x2, y1, fill="#f1c40f", width=3)
-                if lat_oriz == 2:
-                    self.canvas.create_line(x1, y2, x2, y2, fill="#f1c40f", width=3)
-
-                if lat_vert >= 1:
-                    self.canvas.create_line(x1, y1, x1, y2, fill="#f1c40f", width=3)
-                if lat_vert == 2:
-                    self.canvas.create_line(x2, y1, x2, y2, fill="#f1c40f", width=3)
-
-            if (x2 - x1) > 35 and (y2 - y1) > 20:
-                txt = f"{p.nume}\n{int(p.lungime)}x{int(p.latime)}"
-                self.canvas.create_text((x1 + x2) / 2, (y1 + y2) / 2, text=txt, fill="white", font=("Segoe UI", 8, "bold"))
+        self.canvas.create_image(0,0,image=self.imagine,anchor="nw")
 
     def exporta_schita(self):
-        if not self.rezultat or not self.coala_setari:
-            messagebox.showwarning("Atenție", "Calculează debitarea înainte de export!")
-            return
+        cale = filedialog.asksaveasfilename(defaultextension=".png",filetypes=[("Schiță PNG","*.png")])
+        if cale:
+            try:
+                schita(self.coala_setari,self.rezultat.coli[self.pagina_curenta],(2200,1500)).save(cale,"PNG")
+            except OSError as e:
+                messagebox.showerror("Export nereușit",str(e))
 
-        cale = filedialog.asksaveasfilename(defaultextension=".png", filetypes=[("Imagine PNG", "*.png")], title="Salvează schița de debitare")
+    def exporta_csv(self):
+        cale = filedialog.asksaveasfilename(defaultextension=".csv",filetypes=[("Lista CSV","*.csv")])
+        if cale:
+            try:
+                with open(cale,"w",newline="",encoding="utf-8-sig") as f:
+                    tabel = csv.writer(f,delimiter=";")
+                    tabel.writerow(["Coala","Piesă","X (mm)","Y (mm)","L (mm)","l (mm)","Rotită"])
+                    for pagina in self.rezultat.coli:
+                        for p in pagina.piese_amplasate:
+                            tabel.writerow([pagina.index,p.nume,p.x,p.y,p.lungime,p.latime,"Da" if p.rotita else "Nu"])
+                    for p in self.rezultat.piese_neincapute:
+                        tabel.writerow(["Neîncăpută",p.nume,"","",p.lungime,p.latime,""])
+            except OSError as e:
+                messagebox.showerror("Export nereușit",str(e))
+
+    def salveaza(self):
+        try:
+            proiect = {"versiune":1,"coala":date_obiect(self._coala(),CAMPURI_COALA),
+                       "piese":[date_obiect(p,CAMPURI_PIESA) for p in self.lista_piese]}
+        except ValueError as e:
+            messagebox.showerror("Coală invalidă",str(e))
+            return
+        cale = filedialog.asksaveasfilename(defaultextension=".json",filetypes=[("Proiect AutoCut","*.json")])
+        if cale:
+            temporar = None
+            try:
+                with NamedTemporaryFile("w",encoding="utf-8",dir=Path(cale).parent,delete=False) as f:
+                    temporar = Path(f.name)
+                    json.dump(proiect,f,ensure_ascii=False,indent=2)
+                temporar.replace(cale)
+            except OSError as e:
+                messagebox.showerror("Salvare nereușită",str(e))
+            finally:
+                if temporar:
+                    temporar.unlink(missing_ok=True)
+
+    def deschide(self):
+        cale = filedialog.askopenfilename(filetypes=[("Proiect AutoCut","*.json")])
         if not cale:
             return
-
-        coala = self.coala_setari
-        coala_curenta = self.rezultat.coli[self.pagina_curenta]
-
-        w_img, h_img = 2200, 1500
-        img = Image.new("RGB", (w_img, h_img), color="#1e1e1e")
-        draw = ImageDraw.Draw(img)
-
-        scara = min((w_img - 160) / coala.lungime, (h_img - 240) / coala.latime)
-        ox = (w_img - coala.lungime * scara) / 2
-        oy = ((h_img - 100) - coala.latime * scara) / 2 + 100
-
-        info = f"AutoCut - Coala {self.pagina_curenta + 1}/{len(self.rezultat.coli)} | Dim: {int(coala.lungime)}x{int(coala.latime)} mm | Deșeu: {coala_curenta.procent_deseu:.1f}%"
-        draw.text((ox, 40), info, fill="white")
-
-        draw.rectangle([ox, oy, ox + coala.lungime * scara, oy + coala.latime * scara], fill="#d9c3a3", outline="white", width=3)
-
-        if coala.margine_tivire > 0:
-            t = coala.margine_tivire * scara
-            draw.rectangle([ox + t, oy + t, ox + coala.lungime * scara - t, oy + coala.latime * scara - t], outline="#8c7b66", width=2)
-
-        culori = ["#2980b9", "#27ae60", "#8e44ad", "#d35400", "#16a085"]
-
-        for p in coala_curenta.piese_amplasate:
-            x1 = ox + p.x * scara
-            y1 = oy + p.y * scara
-            x2 = x1 + p.lungime * scara
-            y2 = y1 + p.latime * scara
-
-            col = culori[hash(p.nume) % len(culori)]
-            draw.rectangle([x1, y1, x2, y2], fill=col, outline="white", width=2)
-
-            orig = p.piesa_originala
-            if orig:
-                lat_L = orig.laturi_cant_l
-                lat_l = orig.laturi_cant_w
-
-                lat_oriz = lat_l if p.rotita else lat_L
-                lat_vert = lat_L if p.rotita else lat_l
-
-                if lat_oriz >= 1:
-                    draw.line([(x1, y1), (x2, y1)], fill="#f1c40f", width=4)
-                if lat_oriz == 2:
-                    draw.line([(x1, y2), (x2, y2)], fill="#f1c40f", width=4)
-                if lat_vert >= 1:
-                    draw.line([(x1, y1), (x1, y2)], fill="#f1c40f", width=4)
-                if lat_vert == 2:
-                    draw.line([(x2, y1), (x2, y2)], fill="#f1c40f", width=4)
-
-            if (x2 - x1) > 50 and (y2 - y1) > 30:
-                txt = f"{p.nume} ({int(p.lungime)}x{int(p.latime)})"
-                draw.text((x1 + 6, y1 + 6), txt, fill="white")
-
-        img.save(cale, "PNG")
-        messagebox.showinfo("Succes", f"Schița a fost exportată cu succes:\n{cale}")
+        try:
+            proiect = json.loads(Path(cale).read_text(encoding="utf-8-sig"))
+            if proiect["versiune"] != 1 or not isinstance(proiect["piese"],list):
+                raise ValueError("Format de proiect necunoscut.")
+            coala = Coala(**proiect["coala"])
+            piese = [Piesa(**item) for item in proiect["piese"]]
+        except (ValueError,TypeError,KeyError,OSError) as e:
+            messagebox.showerror("Proiect invalid",str(e))
+            return
+        self.tabel.delete(*self.tabel.get_children())
+        self.lista_piese.clear()
+        for v,camp in zip(self.coala,CAMPURI_COALA):
+            v.set(str(getattr(coala,camp)))
+        for p in piese:
+            self._insereaza(p)
+        self._invalideaza()
