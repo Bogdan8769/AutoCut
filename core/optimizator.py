@@ -23,83 +23,72 @@ class OptimizatorDebitare:
         self.coala = coala
 
     def optimizeaza(self, lista_piese):
-        piese_individuale = []
-        for p in lista_piese:
-            for _ in range(p.cantitate):
-                piese_individuale.append(p)
+        piese, respinse = [], []
+        for piesa in lista_piese:
+            incape = any(l <= self.coala.lungime_utila and h <= self.coala.latime_utila
+                         for l, h, _ in self._orientari(piesa))
+            destinatie = piese if incape else respinse
+            destinatie.extend([piesa] * piesa.cantitate)
 
-        # Sortare descrescatoare dupa arie (First Fit Decreasing)
-        piese_individuale.sort(key=lambda x: x.lungime * x.latime, reverse=True)
+        # Păstrăm rezultatul metodei inițiale între variantele comparate.
+        ordine_arie = sorted(piese, key=lambda p: p.lungime * p.latime, reverse=True)
+        ordine_latura = sorted(piese, key=lambda p: (max(p.lungime, p.latime),
+                                                    min(p.lungime, p.latime)), reverse=True)
+        variante = (self._aseaza(ordine_arie, metoda_initiala=True),
+                    self._aseaza(ordine_arie), self._aseaza(ordine_latura))
+        coli = min(variante, key=lambda v: (len(v), -sum(c.suprafata_utila ** 2 for c in v)))
+        total = len(coli) * self.coala.lungime * self.coala.latime
+        util = sum(c.suprafata_utila for c in coli)
+        deseu = 100 * (1 - util / total) if total else 0
+        return RezultatOptimizare(coli, respinse, util, total, deseu)
 
-        coli_generate = []
-        piese_ramase = list(piese_individuale)
-        kerf = self.coala.grosime_panza
-        idx_coala = 1
+    @staticmethod
+    def _orientari(p):
+        yield p.lungime, p.latime, False
+        if p.permite_rotatie and p.lungime != p.latime:
+            yield p.latime, p.lungime, True
 
-        while piese_ramase and idx_coala <= 50:
-            spatii = [{
-                "x": self.coala.margine_tivire,
-                "y": self.coala.margine_tivire,
-                "w": self.coala.lungime_utila,
-                "h": self.coala.latime_utila
-            }]
+    def _alege(self, spatii, p, initiala):
+        best = None
+        for i, (_, _, w, h) in enumerate(spatii):
+            for l, a, rot in self._orientari(p):
+                dw, dh = w - l, h - a
+                if min(dw, dh) < 0:
+                    continue
+                if initiala:
+                    return i, l, a, rot
+                scor = (min(dw, dh), max(dw, dh), i, rot)
+                if best is None or scor < best[0]:
+                    best = (scor, (i, l, a, rot))
+        return best[1] if best else None
 
-            piese_coala = []
-            neplasate = []
-
-            for p in piese_ramase:
-                gasit = False
-                for i, sp in enumerate(spatii):
-                    # Incercare orientare normala
-                    if p.lungime <= sp["w"] and p.latime <= sp["h"]:
-                        ales = (p.lungime, p.latime, False)
-                        gasit = True
-                    # Incercare rotire la 90 de grade
-                    elif p.permite_rotatie and p.latime <= sp["w"] and p.lungime <= sp["h"]:
-                        ales = (p.latime, p.lungime, True)
-                        gasit = True
-
-                    if gasit:
-                        spatiu = spatii.pop(i)
-                        pL, pl, rot = ales
-
-                        piese_coala.append(PiesaAmplasata(p.nume, spatiu["x"], spatiu["y"], pL, pl, rot))
-
-                        # Taietura ghilotina: despicam spatiul ramas in doua
-                        if spatiu["w"] - pL - kerf > 0:
-                            spatii.append({
-                                "x": spatiu["x"] + pL + kerf,
-                                "y": spatiu["y"],
-                                "w": spatiu["w"] - pL - kerf,
-                                "h": pl
-                            })
-                        if spatiu["h"] - pl - kerf > 0:
-                            spatii.append({
-                                "x": spatiu["x"],
-                                "y": spatiu["y"] + pl + kerf,
-                                "w": spatiu["w"],
-                                "h": spatiu["h"] - pl - kerf
-                            })
-
-                        spatii.sort(key=lambda s: (s["y"], s["x"]))
-                        break
-
-                if not gasit:
-                    neplasate.append(p)
-
-            if not piese_coala:
-                break
-
-            suprafata_utila = sum(p.lungime * p.latime for p in piese_coala)
-            suprafata_coala = self.coala.lungime * self.coala.latime
-            deseu = ((suprafata_coala - suprafata_utila) / suprafata_coala) * 100
-
-            coli_generate.append(CoalaCalculata(idx_coala, piese_coala, suprafata_utila, deseu))
-            piese_ramase = neplasate
-            idx_coala += 1
-
-        total_util = sum(c.suprafata_utila for c in coli_generate)
-        total_aria = len(coli_generate) * (self.coala.lungime * self.coala.latime)
-        deseu_mediu = ((total_aria - total_util) / total_aria) * 100 if total_aria > 0 else 0
-
-        return RezultatOptimizare(coli_generate, piese_ramase, total_util, total_aria, deseu_mediu)
+    def _aseaza(self, ramase, metoda_initiala=False):
+        coli = []
+        coala = self.coala
+        k = coala.grosime_panza
+        while ramase:
+            spatii = [(coala.margine_tivire, coala.margine_tivire,
+                       coala.lungime_utila, coala.latime_utila)]
+            amplasate, urmatoare = [], []
+            for p in ramase:
+                loc = self._alege(spatii, p, metoda_initiala)
+                if loc is None:
+                    urmatoare.append(p)
+                    continue
+                i, l, a, rot = loc
+                x, y, w, h = spatii.pop(i)
+                amplasate.append(PiesaAmplasata(p.nume, x, y, l, a, rot, p))
+                dw, dh = w - l - k, h - a - k
+                # Prima tăietură traversează întregul dreptunghi liber.
+                verticala = not metoda_initiala and dw * h > dh * w
+                if dw > 0:
+                    spatii.append((x + l + k, y, dw, h if verticala else a))
+                if dh > 0:
+                    spatii.append((x, y + a + k, l if verticala else w, dh))
+                if metoda_initiala:
+                    spatii.sort(key=lambda sp: (sp[1], sp[0]))
+            util = sum(p.lungime * p.latime for p in amplasate)
+            deseu = 100 * (1 - util / (coala.lungime * coala.latime))
+            coli.append(CoalaCalculata(len(coli) + 1, amplasate, util, deseu))
+            ramase = urmatoare
+        return coli
